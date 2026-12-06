@@ -20,7 +20,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Annotated, Optional
 
-from fastapi import FastAPI, HTTPException, Path
+from fastapi import FastAPI, HTTPException, Path, Query, Request
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field, model_validator
 
@@ -80,8 +80,9 @@ class ResetRequest(BaseModel):
         json_schema_extra={"examples": ["2026-12-06T02:00:00Z"]},
     )
     drift_ppm: Optional[float] = Field(
-        default=None, ge=1, le=1000,
-        description="Maximum local clock drift rate, parts per million.",
+        default=None, ge=0, le=1000,
+        description="Maximum local clock drift rate, parts per million. "
+        "0 disables drift widening (exact shifts).",
         json_schema_extra={"examples": [75]},
     )
     wait_cap_minutes: Optional[float] = Field(
@@ -196,9 +197,94 @@ def healthz() -> dict:
     return {"status": "ok"}
 
 
-@app.get("/api/state", summary="Virtual clock, alarms, samples and audit tail")
-def get_state() -> dict:
-    return store.state_view()
+@app.get(
+    "/api/state",
+    summary="Full drill state, or alarms whose published UTC window hits a range",
+    description=(
+        "Without query parameters this returns the original full state "
+        "(clock, config, every alarm/sample with projections and the audit "
+        "tail).\n\n"
+        "Add `start` and `end` (UTC ISO-8601; a naive value is read as UTC, "
+        "`Z`/offset accepted) to switch to the narrow time-range mode: it "
+        "returns only alarms that published **with a frozen UTC window** and "
+        "the window exactly as frozen at publication.  The segment is "
+        "half-open `[start, end)` -- the start is included, the end is "
+        "excluded -- and `start` must be strictly before `end` (otherwise "
+        "422).\n\n"
+        "Matching: a non-zero-width published window must have real "
+        "positive-length overlap with the segment; a zero-width (point) "
+        "window matches iff its instant satisfies `start <= point < end`.  "
+        "Alarms published early via the accuracy target are indexed as soon "
+        "as they publish; backfilled samples never move the returned "
+        "publication window; `POST /api/demo/reset` starts a new round with "
+        "an empty index.\n\n"
+        "The range path reads a sorted block index of frozen windows and "
+        "never re-projects samples.  `inspected_alarms` (also exposed as "
+        "`inspected`/`scanned_alarms`/`checked_alarms`) reports how many "
+        "indexed records were actually predicate-checked (block-pruned "
+        "batches are in `skipped_alarms`); `matches`, `hits` and `alarms` "
+        "carry the same hit list (`alarm_id` + `utc_window`).\n\n"
+        "Accepted endpoint aliases: `utc_start`/`utc_end`, "
+        "`start_utc`/`end_utc`, `start_time`/`end_time`, `from`/`to`."
+    ),
+)
+def get_state(
+    request: Request,
+    start: Annotated[
+        Optional[str],
+        Query(
+            description="UTC start of the query segment, inclusive. "
+            "ISO-8601 (e.g. `2026-12-06T02:10:00Z`); naive input is parsed as UTC.",
+            json_schema_extra={"examples": ["2026-12-06T02:10:00Z"]},
+        ),
+    ] = None,
+    end: Annotated[
+        Optional[str],
+        Query(
+            description="UTC end of the query segment, exclusive. "
+            "Must be strictly later than `start`.",
+            json_schema_extra={"examples": ["2026-12-06T02:13:00Z"]},
+        ),
+    ] = None,
+) -> dict:
+    # Canonical params are declared above so they show up in /docs; the
+    # alias families are accepted for callers that already use other names.
+    qp = request.query_params
+    raw_start = start
+    if raw_start is None:
+        for key in ("utc_start", "start_utc", "start_time", "from"):
+            if key in qp:
+                raw_start = qp[key]
+                break
+    raw_end = end
+    if raw_end is None:
+        for key in ("utc_end", "end_utc", "end_time", "to"):
+            if key in qp:
+                raw_end = qp[key]
+                break
+
+    if raw_start is None and raw_end is None:
+        return store.state_view()
+    if raw_start is None or raw_end is None:
+        raise HTTPException(
+            status_code=422,
+            detail="UTC range query requires both 'start' and 'end' "
+            "(ISO-8601 UTC); call /api/state without parameters for the full state.",
+        )
+    try:
+        range_start = parse_utc(raw_start)
+        range_end = parse_utc(raw_end)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if range_start >= range_end:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "start must be strictly earlier than end; the query segment "
+                "is [start, end) and zero-width segments are not allowed."
+            ),
+        )
+    return store.query_state_range(range_start, range_end)
 
 
 @app.post("/api/clock/advance", summary="Advance the virtual clock")

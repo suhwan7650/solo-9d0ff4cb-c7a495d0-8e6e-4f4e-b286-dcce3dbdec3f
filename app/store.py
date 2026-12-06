@@ -19,6 +19,7 @@ Rules implemented here
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from threading import RLock
@@ -73,6 +74,12 @@ class SampleState:
 
 
 class DrillStore:
+    # Block size for the frozen-window interval index.  Blocks whose largest
+    # window end is at/before the query start are skipped wholesale, so a
+    # narrow query never has to touch the batch of unrelated historical
+    # alarms that sit far before the fault segment.
+    RANGE_INDEX_BLOCK = 16
+
     def __init__(
         self,
         *,
@@ -98,6 +105,19 @@ class DrillStore:
             self.samples: dict[str, SampleState] = {}
             self.audit: list[dict] = []
             self.tick = 0
+            # Frozen publication-window index for GET /api/state range mode.
+            # Positive-width rows are kept in non-decreasing ``low`` order with
+            # a parallel ``_window_lows`` array (same indices) and one
+            # max-``high`` entry per block; zero-width (point) windows live in
+            # their own sorted parallel arrays because their match rule is
+            # point-in-[start, end), not positive overlap.  Everything here is
+            # derived solely from ``published_window`` -- range queries never
+            # project samples.
+            self._window_rows: list[tuple[datetime, datetime, str]] = []
+            self._window_lows: list[datetime] = []
+            self._window_block_max_high: list[datetime] = []
+            self._point_rows: list[tuple[datetime, str]] = []
+            self._point_times: list[datetime] = []
             self._audit("drill.reset", clock_utc=format_utc(self.clock))
 
     # -- clock ------------------------------------------------------------
@@ -214,6 +234,10 @@ class DrillStore:
         state.published_status = status
         state.published_window = window
         state.published_reason = reason
+        # The publication-time window is frozen and immediately queryable in
+        # range mode -- whether publication happened at the cap or early via
+        # the accuracy target.  待核 alarms carry no window and are not indexed.
+        self._index_published_window(state)
         self._audit(
             "alarm.publish",
             alarm_id=state.record.alarm_id,
@@ -221,6 +245,158 @@ class DrillStore:
             window=_window_view(window),
             reason=reason,
         )
+
+    # -- frozen-window index (UTC range queries) --------------------------
+    def _index_published_window(self, state: AlarmState) -> None:
+        window = state.published_window
+        if state.published_status != "published" or window is None:
+            return
+        aid = state.record.alarm_id
+        if window.low == window.high:
+            pos = bisect_left(self._point_times, window.low)
+            self._point_times.insert(pos, window.low)
+            self._point_rows.insert(pos, (window.low, aid))
+            return
+        pos = bisect_left(self._window_lows, window.low)
+        self._window_lows.insert(pos, window.low)
+        self._window_rows.insert(pos, (window.low, window.high, aid))
+        self._rebuild_window_block_max()
+
+    def _rebuild_window_block_max(self) -> None:
+        block = self.RANGE_INDEX_BLOCK
+        self._window_block_max_high = [
+            max(high for _, high, _ in self._window_rows[i : i + block])
+            for i in range(0, len(self._window_rows), block)
+        ]
+
+    def query_state_range(self, start: datetime, end: datetime) -> dict:
+        """Hit list for ``GET /api/state?start=...&end=...``.
+
+        The query segment is the half-open UTC interval ``[start, end)``.
+        A non-zero-width published window matches only when it has *actual*
+        positive-length overlap with the segment (``w.low < end`` and
+        ``w.high > start``); a zero-width window (a single UTC point) matches
+        when the point itself falls in ``[start, end)``.
+
+        The scan is driven by the frozen publication-window index: a bisect
+        bounds the right side and block maxima let whole batches of windows
+        that ended before ``start`` be skipped.  No sample is projected here --
+        the returned windows are exactly the ones frozen at publication.
+        """
+        with self.lock:
+            start = start.astimezone(UTC)
+            end = end.astimezone(UTC)
+            hits: list[AlarmState] = []
+            inspected = 0
+            skipped = 0
+
+            # Non-zero-width windows: only rows with low < end can overlap.
+            right = bisect_left(self._window_lows, end)
+            block = self.RANGE_INDEX_BLOCK
+            last_block = (right - 1) // block if right > 0 else -1
+            for bi in range(0, last_block + 1):
+                bstart = bi * block
+                bend = min(bstart + block, len(self._window_rows), right)
+                block_full_and_inside = (
+                    bstart + block <= len(self._window_rows)
+                    and bstart + block <= right
+                )
+                # Every window in this block ends at/before start -> no
+                # positive overlap is possible (point windows are indexed
+                # separately, so the start-inclusive boundary does not apply
+                # here).
+                if (
+                    block_full_and_inside
+                    and self._window_block_max_high[bi] <= start
+                ):
+                    skipped += bend - bstart
+                    continue
+                for i in range(bstart, bend):
+                    low, high, aid = self._window_rows[i]
+                    inspected += 1
+                    if low < end and high > start:
+                        state = self.alarms.get(aid)
+                        if state is not None and state.published_window is not None:
+                            hits.append(state)
+
+            # Zero-width windows: direct bisect into [start, end).
+            p_left = bisect_left(self._point_times, start)
+            p_right = bisect_left(self._point_times, end)
+            for i in range(p_left, p_right):
+                _, aid = self._point_rows[i]
+                inspected += 1
+                state = self.alarms.get(aid)
+                if state is not None and state.published_window is not None:
+                    hits.append(state)
+
+            hits.sort(
+                key=lambda s: (s.published_window.low, s.record.alarm_id)
+            )
+            match_views = [self._range_match_view(state) for state in hits]
+            indexed = len(self._window_rows) + len(self._point_rows)
+            self._audit(
+                "state.range_query",
+                start_utc=format_utc(start),
+                end_utc=format_utc(end),
+                matches=[v["alarm_id"] for v in match_views],
+                inspected_alarms=inspected,
+                skipped_alarms=skipped,
+                indexed_windows=indexed,
+            )
+            return {
+                "mode": "utc_range",
+                "query": {
+                    "start": format_utc(start),
+                    "end": format_utc(end),
+                    "segment": "[start, end)",
+                    "start_inclusive": True,
+                    "end_inclusive": False,
+                },
+                "count": len(match_views),
+                # The hit list under three natural keys; all reference the
+                # same lightweight views built from frozen windows only.
+                "matches": match_views,
+                "hits": match_views,
+                # State-style alias so callers can read the hit list the same
+                # way they read the full /api/state payload.
+                "alarms": match_views,
+                # How many indexed alarm records had their match predicate
+                # evaluated at leaf level; block-pruned batches are counted in
+                # skipped_alarms instead.  The short keys are aliases for the
+                # same instrumentation counter.
+                "inspected_alarms": inspected,
+                "inspected": inspected,
+                "scanned_alarms": inspected,
+                "checked_alarms": inspected,
+                "skipped_alarms": skipped,
+                "indexed_windows": indexed,
+            }
+
+    def _range_match_view(self, state: AlarmState) -> dict:
+        window = state.published_window
+        assert window is not None
+        is_point = window.low == window.high
+        return {
+            "alarm_id": state.record.alarm_id,
+            "status": state.published_status,
+            "status_label": STATUS_LABEL[state.published_status],
+            "local_ts": format_instant(state.record.local_ts),
+            "local_ts_precision": "original gateway clock reading, unadjusted",
+            "received_at": format_instant(state.received_at),
+            "published_at": (
+                format_instant(state.published_at) if state.published_at else None
+            ),
+            # The window frozen when the alarm was published -- backfills can
+            # never move it.
+            "utc_window": _window_view(window),
+            "window_final": True,
+            "zero_width_window": is_point,
+            "match_rule": (
+                "zero-width point tested with start <= point < end"
+                if is_point
+                else "positive-length overlap with [start, end)"
+            ),
+        }
 
     def _release_due(self) -> list[dict]:
         """Publish every alarm whose post-receipt waiting cap has elapsed."""
